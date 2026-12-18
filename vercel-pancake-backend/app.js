@@ -122,11 +122,11 @@ async function fetchRangeChunks(password,from,to,{force=false}={}){
 function combineRangePayloads(payloads,from,to){
   const orders=[],dayReconciliation={};
   let posReconciliation={},skippedOrders=0,latest=payloads[payloads.length-1];
-  const nhanh={configured:false,fetched:0,duplicates:0,added:0};
+  const nhanh={configured:false,fetched:0,posOrders:0,posWithPhone:0,matched:0,statusChanged:0,nhanhUnlinked:0};
   for(const p of payloads){
     orders.push(...p.orders);
     const n=p.meta?.nhanh;
-    if(n){nhanh.configured=nhanh.configured||!!n.configured;['fetched','duplicates','added'].forEach(k=>nhanh[k]+=Number(n[k])||0);if(n.error)nhanh.error=n.error}
+    if(n){nhanh.configured=nhanh.configured||!!n.configured;['fetched','posOrders','posWithPhone','matched','statusChanged','nhanhUnlinked'].forEach(k=>nhanh[k]+=Number(n[k])||0);if(n.error)nhanh.error=n.error}
     Object.assign(dayReconciliation,p.meta?.dayReconciliation||{});
     if(posReconciliation&&p.meta?.posReconciliation)Object.assign(posReconciliation,p.meta.posReconciliation);
     else posReconciliation=null;
@@ -175,8 +175,8 @@ function setMode(mode){
   $('modePill').classList.toggle('demo',!live);
   const direct=live&&meta.transport==='VERCEL_DIRECT';
   const serverSnapshot=live&&meta.transport==='VERCEL_SNAPSHOT';
-  const withNhanh=live&&Number(meta.nhanh?.added)>0;
-  $('sourceText').textContent=live?(direct?(withNhanh?'PANCAKE + NHANH · TRỰC TIẾP':'PANCAKE · TRỰC TIẾP'):serverSnapshot?'PANCAKE · ĐANG CẬP NHẬT':'PANCAKE · DỰ PHÒNG'):'CHƯA MỞ LIVE';
+  const withNhanh=live&&Number(meta.nhanh?.matched)>0;
+  $('sourceText').textContent=live?(direct?(withNhanh?'PANCAKE · TRẠNG THÁI NHANH':'PANCAKE · TRỰC TIẾP'):serverSnapshot?'PANCAKE · ĐANG CẬP NHẬT':'PANCAKE · DỰ PHÒNG'):'CHƯA MỞ LIVE';
   $('sourceSub').textContent=live?(direct?'Backend cập nhật trực tiếp':serverSnapshot?'Đã mở dữ liệu, đang lấy bản mới':'Bản mã hóa GitHub dự phòng'):'Không hiển thị số liệu giả';
   updateDataFreshness();
 }
@@ -494,12 +494,12 @@ function openOrderDrill(type,value,title,opts={}){
     rows.length>300?`<span>Đang hiển thị 300/${numFmt(rows.length)} đơn</span>`:''
   ].join('');
   $('orderDrillRows').innerHTML=shown.map(o=>`<tr>
-    <td data-label="Mã đơn">${esc(o.orderCode||'—')}</td>
+    <td data-label="Mã đơn">${esc(o.orderCode||'—')}${o.nhanhOrderCode?`<br><small>${esc(o.nhanhOrderCode)}</small>`:''}</td>
     <td data-label="Ngày giờ">${esc(formatOrderTime(o))}</td>
     <td data-label="Sale">${esc(o.salesStaff||'Chưa gán')}</td>
     <td data-label="Kênh">${esc(o.channel||'Khác')}</td>
     <td data-label="Page">${esc(pageLabel(o))}</td>
-    <td data-label="Trạng thái">${esc(statusLabels[o.status]||o.status||'—')}</td>
+    <td data-label="Trạng thái" title="${esc(o.statusName||'')}">${esc(statusLabels[o.status]||o.status||'—')}${o.statusSource==='NHANH'?' <small>· Nhanh</small>':''}</td>
     <td data-label="Sau CK">${money(orderRevenue(o))}</td>
     <td data-label="Lý do hoàn">${o.status==='HOAN'?esc(returnReasonLabel(o)):'—'}</td>
   </tr>`).join('')||'<tr><td colspan="8">Không có đơn phù hợp bộ lọc.</td></tr>';
@@ -523,11 +523,10 @@ function posBridge(rows){
   const dates=selectedCalendarDays();
   if(!dates.length||(meta.from&&dates[0]<meta.from)||(meta.to&&dates[dates.length-1]>meta.to))return null;
   const refs=dates.map(d=>pr[d]).filter(Boolean);
-  const b={posOrders:sum(refs,x=>x.posOrders),posNet:sum(refs,x=>x.posNet),cancelledOrders:sum(refs,x=>x.cancelledOrders),cancelledNet:sum(refs,x=>x.cancelledNet),untrackedOrders:sum(refs,x=>x.untrackedOrders),untrackedNet:sum(refs,x=>x.untrackedNet),nhanhOrders:sum(refs,x=>x.nhanhOrders||0),nhanhNet:sum(refs,x=>x.nhanhNet||0)};
+  const b={posOrders:sum(refs,x=>x.posOrders),posNet:sum(refs,x=>x.posNet),cancelledOrders:sum(refs,x=>x.cancelledOrders),cancelledNet:sum(refs,x=>x.cancelledNet),untrackedOrders:sum(refs,x=>x.untrackedOrders),untrackedNet:sum(refs,x=>x.untrackedNet)};
   const k=overview(rows);
-  // Đơn Nhanh.vn không trùng Pancake được cộng thêm vào tổng dashboard.
-  b.expectedNet=b.posNet-b.cancelledNet-b.untrackedNet+b.nhanhNet;
-  b.expectedOrders=b.posOrders-b.cancelledOrders-b.untrackedOrders+b.nhanhOrders;
+  b.expectedNet=b.posNet-b.cancelledNet-b.untrackedNet;
+  b.expectedOrders=b.posOrders-b.cancelledOrders-b.untrackedOrders;
   b.ok=Math.abs(b.expectedNet-k.createdRevenue)<.01&&b.expectedOrders===k.orders;
   b.net=k.createdRevenue;b.orders=k.orders;
   return b
@@ -537,7 +536,6 @@ function posBridgeHtml(b){
   const parts=[`POS ${money(b.posNet)} (${numFmt(b.posOrders)} đơn)`];
   if(b.cancelledOrders)parts.push(`− huỷ ${money(b.cancelledNet)} (${numFmt(b.cancelledOrders)})`);
   if(b.untrackedOrders)parts.push(`− ngoài Ads/Live/Zalo ${money(b.untrackedNet)} (${numFmt(b.untrackedOrders)})`);
-  if(b.nhanhOrders)parts.push(`+ Nhanh.vn ${money(b.nhanhNet)} (${numFmt(b.nhanhOrders)})`);
   return `<div class="heroRecon ${b.ok?'good':'bad'}" title="POS · Đơn hàng · Tất cả, lọc loại trừ nguồn CSKH và Đơn đổi">Đối chiếu ${parts.join(' ')} = ${money(b.expectedNet)} ${b.ok?'✓ khớp':'✕ lệch '+money(b.net-b.expectedNet)}</div>`
 }
 function renderReconciliation(rows){
@@ -562,11 +560,18 @@ function renderReconciliation(rows){
       checks.push({name:'POS · Tất cả (loại CSKH + Đơn đổi)',ok:true,text:`${money(b.posNet)} · ${numFmt(b.posOrders)} đơn`});
       checks.push({name:'− Đơn huỷ / xoá',ok:true,text:`${money(b.cancelledNet)} · ${numFmt(b.cancelledOrders)} đơn`});
       if(b.untrackedOrders)checks.push({name:'− Ngoài Ads / Live / Zalo',ok:true,text:`${money(b.untrackedNet)} · ${numFmt(b.untrackedOrders)} đơn`});
-      if(b.nhanhOrders)checks.push({name:'+ Đơn Nhanh.vn (không trùng Pancake)',ok:true,text:`${money(b.nhanhNet)} · ${numFmt(b.nhanhOrders)} đơn`});
       checks.push({name:'= Khớp POS sau khi trừ',ok:b.ok,text:`${money(b.expectedNet)} · ${numFmt(b.expectedOrders)} đơn`});
     }
   }else{
     checks.push({name:'Đối soát nguồn API',ok:true,text:'Đang có bộ lọc · kiểm tra nội bộ'});
+  }
+  const nh=meta.nhanh;
+  if(nh?.configured){
+    if(nh.error)checks.push({name:'Trạng thái theo Nhanh.vn',ok:true,text:'Nhanh lỗi · đang dùng trạng thái POS'});
+    else{
+      const linked=rows.filter(o=>o.nhanhOrderCode).length;
+      checks.push({name:'Trạng thái theo Nhanh.vn (SĐT + mã SP)',ok:true,text:`${numFmt(linked)}/${numFmt(rows.length)} đơn POS nối được`});
+    }
   }
   const bad=checks.filter(x=>!x.ok);
   $('reconcileHealth').textContent=bad.length?'CÓ LỆCH':'DỮ LIỆU OK';
