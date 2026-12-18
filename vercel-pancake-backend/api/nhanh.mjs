@@ -328,7 +328,7 @@ async function runInspect(){
       const codes=new Set(JSON.stringify(r.items||r.variations||r.order_items||[]).toUpperCase().match(codeRe)||[]);
       const created=String(getPath(r,'inserted_at|created_at')||'');
       const net=num(getPath(r,'total_price_after_sub_discount|total_price'));
-      (pByPhone.get(k)||pByPhone.set(k,[]).get(k)).push({codes,created,net});
+      (pByPhone.get(k)||pByPhone.set(k,[]).get(k)).push({codes,created,net,gross:num(getPath(r,'total_price')),ship:num(getPath(r,'shipping_fee')),seller:String(getPath(r,'assigning_seller.name|seller.name|creator.name')||'')});
     }
     const nOrderNet=o=>(Array.isArray(o.products)?o.products:[]).reduce((a,p)=>a+num(p.totalAmount),0);
     const cls=orders.map(o=>{
@@ -339,6 +339,20 @@ async function runInspect(){
       return {o,phone:!!cand.length,codeHit,amtHit,noPhone:!k};
     });
     const un=cls.filter(c=>!c.phone);
+    const near=(a,b)=>b>0&&Math.abs(a-b)<=Math.max(1000,b*0.01);
+    const pairs=cls.filter(c=>c.phone).map(c=>{const k=phoneKey(c.o.shippingAddress?.mobile);const cands=pByPhone.get(k)||[];return {o:c.o,p:cands}});
+    const formulas={
+      productsTotal:o=>nOrderNet(o),
+      productsTotalPlusShip:o=>nOrderNet(o)+num(o.carrier?.customerShipFee),
+      paid:o=>num(o.payment?.codAmount)+num(o.payment?.transfer?.amount)+num(o.payment?.deposit?.amount)+num(o.payment?.credit?.amount)+num(o.payment?.usedPoints?.amount),
+      priceQtyMinusDisc:o=>(Array.isArray(o.products)?o.products:[]).reduce((a,p)=>a+num(p.price)*num(p.quantity)-num(p.discountAmount),0)-num(o.payment?.discount?.amount)
+    };
+    const fit={};
+    for(const [name,f] of Object.entries(formulas)){
+      fit[name]={vsNet:pairs.filter(x=>x.p.some(c=>near(f(x.o),c.net))).length,vsGross:pairs.filter(x=>x.p.some(c=>near(f(x.o),c.gross))).length};
+    }
+    console.log('[nhanh-inspect:8]',JSON.stringify({pairs:pairs.length,fit,pancakeShipSum:Math.round(praw.reduce((a,r)=>a+num(getPath(r,'shipping_fee')),0))}));
+    console.log('[nhanh-inspect:9]',JSON.stringify({pancakeSellers:countBy(praw,r=>getPath(r,'assigning_seller.name|seller.name|creator.name'),20),pancakeStatusByCode:countBy(praw,r=>getPath(r,'status'),20)}));
     out.match={phone:cls.filter(c=>c.phone).length,phoneAndCode:cls.filter(c=>c.codeHit).length,phoneAndAmount:cls.filter(c=>c.amtHit).length,phoneOnlyNoCodeNoAmt:cls.filter(c=>c.phone&&!c.codeHit&&!c.amtHit).length,nhanhNoPhone:cls.filter(c=>c.noPhone).length,
       unmatched:un.length,
       unmatchedBySource:countBy(un,c=>c.o.channel?.trafficSource),
