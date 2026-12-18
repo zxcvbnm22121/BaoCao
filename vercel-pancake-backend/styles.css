@@ -521,7 +521,7 @@ dialog::backdrop{background:rgba(10,10,10,.45);backdrop-filter:blur(2px)}
   .reportKindGroup .productPeriodBtn{min-width:0}
   .tablePanel table.reportTable.kind-live{min-width:700px}
   .reportTable.kind-live .rWeekCol{display:none}
-  .mobileBottomNav{position:fixed;left:0;right:0;bottom:0;z-index:75;display:grid;grid-template-columns:repeat(7,1fr);background:var(--surface);border-top:1px solid var(--border);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+  .mobileBottomNav{position:fixed;left:0;right:0;bottom:0;z-index:75;display:grid;grid-template-columns:repeat(8,1fr);background:var(--surface);border-top:1px solid var(--border);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
   .mobileNavBtn{border:0;background:transparent;color:var(--muted);border-radius:10px;min-height:52px;display:grid;place-items:center;align-content:center;gap:2px;padding:4px 2px}
   .mobileNavBtn span{font-size:15px;line-height:1}
   .mobileNavBtn b{font-size:10px;font-weight:600}

@@ -2,6 +2,9 @@
   "functions": {
     "api/pancake.mjs": {
       "maxDuration": 60
+    },
+    "api/nhanh.mjs": {
+      "maxDuration": 60
     }
   },
   "headers": [

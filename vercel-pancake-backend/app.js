@@ -217,7 +217,8 @@ function dateRange(kind){
   $('from').value=from;$('to').value=to;
   document.querySelectorAll('[data-range]').forEach(b=>b.classList.toggle('active',b.dataset.range===kind));
   renderAll();
-  loadMainRange()
+  loadMainRange();
+  if(currentView==='nhanh')loadNhanh()
 }
 
 function orderDate(o){
@@ -614,6 +615,7 @@ function renderAll(){
   // The Sale report has its own Sale / month pickers and data loading, so it
   // renders whatever the main date filter or coverage state is.
   try{renderReport()}catch(e){console.error('Render report failed:',e)}
+  try{renderNhanh()}catch(e){console.error('Render Nhanh failed:',e)}
   if(meta.source!=='PANCAKE'){
     $('heroPanel').innerHTML='<div class="heroLabel">Doanh số Ads + Live + Zalo</div><div class="heroValue">—</div><div class="heroSub">Bấm 🔒 và nhập mật khẩu để mở dữ liệu Pancake LIVE.</div>';
     $('kpis').innerHTML='';
@@ -2680,15 +2682,102 @@ function bindReportEvents(){
   $('reportCopyBtn').onclick=copyReportTable
 }
 
+// ---------- Showroom Nhanh.vn ----------
+// Reads /api/nhanh for the From/To range in the filter bar. Today's range is
+// re-read at most once a minute; a past range is kept until the range changes.
+const NHANH_API=location.hostname.endsWith('.vercel.app')
+  ? '/api/nhanh'
+  : 'https://sevenam-pancake-live.vercel.app/api/nhanh';
+const NHANH_REFRESH_MS=60000;
+let nhanhData=null,nhanhKey='',nhanhAt=0,nhanhLoadingKey='',nhanhError=null,nhanhRequestId=0;
+function nhanhRangeKey(){return ($('from')?.value||'')+'|'+($('to')?.value||'')}
+async function loadNhanh({force=false}={}){
+  const pwd=sessionGet('sevenam_dashboard_password');
+  const from=$('from').value,to=$('to').value,key=from+'|'+to;
+  if(!pwd||!from||!to){renderNhanh();return}
+  const fresh=nhanhData&&nhanhKey===key&&(to<vnDate()||Date.now()-nhanhAt<NHANH_REFRESH_MS);
+  if(!force&&(fresh||nhanhLoadingKey===key))return;
+  const requestId=++nhanhRequestId;
+  nhanhLoadingKey=key;
+  renderNhanh();
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),58000);
+  try{
+    const r=await fetch(NHANH_API,{
+      method:'POST',mode:'cors',cache:'no-store',
+      headers:{'Content-Type':'application/json','X-Dashboard-Password':pwd},
+      body:JSON.stringify({from,to}),
+      signal:controller.signal
+    });
+    const body=await r.json().catch(()=>({}));
+    if(requestId!==nhanhRequestId)return;
+    if(!r.ok)throw Object.assign(new Error(body.error||('Nhanh.vn lỗi '+r.status)),{missing:body.missing,detail:body.detail});
+    nhanhData=body;nhanhKey=key;nhanhAt=Date.now();nhanhError=null;
+  }catch(e){
+    if(requestId!==nhanhRequestId)return;
+    nhanhError={message:e?.name==='AbortError'?'Nhanh.vn phản hồi quá lâu, thử lại sau':(e?.message||'Không tải được Nhanh.vn'),missing:e?.missing,detail:e?.detail};
+  }finally{
+    clearTimeout(timer);
+    if(requestId===nhanhRequestId)nhanhLoadingKey='';
+  }
+  renderNhanh();
+}
+function renderNhanh(){
+  const kpis=$('nhanhKpis'),note=$('nhanhNote'),chip=$('nhanhSummary');
+  if(!kpis)return;
+  const depotRows=$('nhanhDepotRows'),saleRows=$('nhanhSaleRows'),dayRows=$('nhanhDayRows');
+  const key=nhanhRangeKey(),data=nhanhKey===key?nhanhData:null,loading=nhanhLoadingKey===key;
+  const showNote=html=>{note.innerHTML=html;note.style.display=html?'block':'none'};
+  const emptyKpis=v=>[mini('Doanh thu',v),mini('Hóa đơn',v),mini('AOV',v),mini('SP bán',v),mini('Chiết khấu',v)].join('');
+  const fill=msg=>{depotRows.innerHTML=`<tr><td colspan="8">${msg}</td></tr>`;saleRows.innerHTML=dayRows.innerHTML=`<tr><td colspan="5">${msg}</td></tr>`};
+  chip.textContent=key.replace('|',' → ');
+  if(!sessionGet('sevenam_dashboard_password')){
+    kpis.innerHTML=emptyKpis('—');fill('Bấm 🔒 và nhập mật khẩu để mở dữ liệu');
+    showNote('');return
+  }
+  if(!data){
+    kpis.innerHTML=emptyKpis(loading?'…':'—');
+    if(loading){fill('Đang tải từ Nhanh.vn…');showNote('');return}
+    if(nhanhError){
+      fill('Chưa có dữ liệu');
+      const missing=nhanhError.missing?.length?`<br>Thiếu biến: <b>${nhanhError.missing.map(esc).join(', ')}</b> (Vercel › Settings › Environment Variables, môi trường Production), sau đó Redeploy.`:'';
+      const d=nhanhError.detail;
+      const detail=d?`<br>Nhanh.vn trả về: ${esc([d.errorCode,d.message].filter(Boolean).join(' · '))}`:'';
+      showNote(`<b>${esc(nhanhError.message)}</b>${missing}${detail}`);
+      return
+    }
+    fill('Chưa có dữ liệu');showNote('');return
+  }
+  const s=data.summary||{};
+  kpis.innerHTML=[
+    mini('Doanh thu',compact(s.revenue)),
+    mini('Hóa đơn',numFmt(s.bills)),
+    mini('AOV',compact(s.aov)),
+    mini('SP bán',numFmt(s.qty)),
+    mini('Chiết khấu',compact(s.discount))
+  ].join('');
+  const warn=[];
+  if(data.meta?.truncated)warn.push('Khoảng ngày có quá nhiều hóa đơn, số liệu có thể chưa đủ.');
+  if(data.meta?.depotWarning)warn.push(esc(data.meta.depotWarning));
+  if(nhanhError&&!loading)warn.push('Lần tải mới nhất bị lỗi, đang hiện số liệu trước đó: '+esc(nhanhError.message));
+  showNote(warn.join('<br>'));
+  chip.textContent=`${key.replace('|',' → ')} · cập nhật ${new Date(data.meta?.lastUpdated||nhanhAt).toLocaleTimeString('vi-VN',{timeZone:'Asia/Bangkok',hour:'2-digit',minute:'2-digit'})}${loading?' · đang tải…':''}`;
+  const depots=Array.isArray(data.byDepot)?data.byDepot:[];
+  depotRows.innerHTML=depots.map((x,i)=>`<tr><td data-label="#">${i+1}</td><td data-label="Showroom">${esc(x.name)}${x.code?` <small>${esc(x.code)}</small>`:''}</td><td data-label="Doanh thu">${money(x.revenue)}</td><td data-label="Tỷ trọng">${pct(x.share)}</td><td data-label="Hóa đơn">${numFmt(x.bills)}</td><td data-label="SP bán">${numFmt(x.qty)}</td><td data-label="AOV">${compact(x.aov)}</td><td data-label="Chiết khấu">${compact(x.discount)}</td></tr>`).join('')||'<tr><td colspan="8">Không có hóa đơn trong khoảng này</td></tr>';
+  const row=x=>`<td data-label="Doanh thu">${money(x.revenue)}</td><td data-label="Hóa đơn">${numFmt(x.bills)}</td><td data-label="SP bán">${numFmt(x.qty)}</td><td data-label="AOV">${compact(x.aov)}</td>`;
+  saleRows.innerHTML=(data.bySale||[]).map(x=>`<tr><td data-label="Nhân viên">${esc(x.name)}</td>${row(x)}</tr>`).join('')||'<tr><td colspan="5">Không có dữ liệu</td></tr>';
+  dayRows.innerHTML=(data.byDay||[]).slice().reverse().map(x=>`<tr><td data-label="Ngày">${esc(x.date)}</td>${row(x)}</tr>`).join('')||'<tr><td colspan="5">Không có dữ liệu</td></tr>'
+}
+
 function switchView(view){
   currentView=view;document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id==='view-'+view));
   document.querySelectorAll('.navBtn').forEach(b=>b.classList.toggle('active',b.dataset.view===view));
   document.querySelectorAll('.mobileNavBtn').forEach(b=>b.classList.toggle('active',b.dataset.mobileView===view));
   document.body.classList.toggle('reportMode',view==='report');
-  const titles={overview:'Tổng quan doanh thu',channels:'Hiệu quả theo kênh',pages:'Doanh thu theo Page',products:'Sản phẩm bán chạy',sales:'Sale Online',report:'Báo cáo Sale',monthly:'Tiến độ tháng'};
+  const titles={overview:'Tổng quan doanh thu',channels:'Hiệu quả theo kênh',pages:'Doanh thu theo Page',products:'Sản phẩm bán chạy',sales:'Sale Online',report:'Báo cáo Sale',monthly:'Tiến độ tháng',nhanh:'Showroom Nhanh.vn'};
   $('pageTitle').textContent=titles[view]||titles.overview;renderAll();
   if(view==='products')loadProductRange();
   if(view==='report')ensureReportData();
+  if(view==='nhanh')loadNhanh();
   window.scrollTo({top:0,behavior:'smooth'})
 }
 
@@ -2763,6 +2852,7 @@ async function loadMainRange({force=false}={}){
   }
 }
 async function refreshLiveWhenVisible(){
+  if(!document.hidden&&currentView==='nhanh')loadNhanh();
   if(document.hidden||mainRangeLoadingKey||meta.source!=='PANCAKE')return;
   await loadMainRange();
   if(currentView==='products'&&!productRangeLoadingKey&&productDateRange().to>=vnDate())loadProductRange();
@@ -2795,7 +2885,7 @@ document.querySelectorAll('[data-product-period]').forEach(b=>b.onclick=()=>{
   }
 });
 if($('productChannel'))$('productChannel').onchange=renderProducts;
-['from','to'].forEach(id=>$(id).onchange=()=>{document.querySelectorAll('[data-range]').forEach(b=>b.classList.remove('active'));renderAll();loadMainRange()});
+['from','to'].forEach(id=>$(id).onchange=()=>{document.querySelectorAll('[data-range]').forEach(b=>b.classList.remove('active'));renderAll();loadMainRange();if(currentView==='nhanh')loadNhanh()});
 ['channel','staff','status'].forEach(id=>$(id).onchange=renderAll);
 document.querySelectorAll('.navBtn').forEach(b=>b.onclick=()=>switchView(b.dataset.view));
 document.querySelectorAll('.mobileNavBtn').forEach(b=>b.onclick=()=>switchView(b.dataset.mobileView));
@@ -2854,6 +2944,7 @@ $('unlockForm').onsubmit=async e=>{
 };
 $('reloadBtn').onclick=async()=>{
   const pwd=sessionGet('sevenam_dashboard_password');
+  if(currentView==='nhanh'&&pwd)loadNhanh({force:true});
   if(meta.source==='PANCAKE'&&pwd){
     try{
       $('app').classList.add('loading');

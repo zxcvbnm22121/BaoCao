@@ -22,6 +22,7 @@ Website theo dõi doanh thu và đơn hàng Pancake, triển khai trên Vercel:
 - Runtime khai báo trong `package.json`: Node.js 24.x.
 - Giao diện chính: `index.html`, `app.js`, `styles.css`.
 - API: `POST /api/pancake`, yêu cầu mật khẩu dashboard.
+- API Nhanh.vn: `POST /api/nhanh` với `{from, to}` (tối đa 93 ngày), yêu cầu mật khẩu dashboard; trả doanh thu hóa đơn bán lẻ tổng hợp theo showroom (kho), nhân viên bán và ngày. Tab **Showroom Nhanh** dùng API này theo khoảng ngày của thanh lọc. `GET /api/nhanh` cho biết đã cấu hình đủ biến chưa; `GET /api/nhanh?check=1` gọi thử Nhanh.vn và chỉ trả ok/mã lỗi, không trả số liệu.
 - Cấu hình hàm serverless và HTTP cache: `vercel.json`.
 - Dự án dùng file tĩnh và API Node.js; hiện không có lệnh `npm run build` hay dependency npm.
 
@@ -35,6 +36,7 @@ Biến môi trường được API sử dụng:
 | `BLOB_READ_WRITE_TOKEN` | Vercel tự thêm khi gắn Blob store; dùng để lưu Data Ads của tab Báo cáo Sale. |
 | `MONTHLY_TARGET` | Mục tiêu doanh thu tháng; có giá trị mặc định trong source. |
 | `ALLOWED_ORIGIN` | Origin được phép gọi API; mặc định là GitHub Pages của repo. |
+| `NHANH_APP_ID`, `NHANH_BUSINESS_ID`, `NHANH_ACCESS_TOKEN` | Thông tin app Open API Nhanh.vn, dùng cho `/api/nhanh`. Token cần quyền đọc hóa đơn bán lẻ và danh sách kho. |
 
 Cấu hình các giá trị thực trong Environment Variables của Vercel. Không đưa khoá API hoặc mật khẩu vào source.
 
@@ -72,6 +74,7 @@ Với Node.js 24, có thể kiểm tra cú pháp từ thư mục gốc:
 ```sh
 node --check vercel-pancake-backend/app.js
 node --check vercel-pancake-backend/api/pancake.mjs
+node --check vercel-pancake-backend/api/nhanh.mjs
 node --check scripts/sync-pancake-pages.mjs
 node --check scripts/sync-nhanh-pages.mjs
 node --check site/app.js
