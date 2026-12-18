@@ -1,7 +1,7 @@
 // /api/nhanh: doanh thu showroom từ Nhanh.vn (hóa đơn bán lẻ, Open API v3).
 //
 //   GET  /api/nhanh           Kiểm tra đã cấu hình biến môi trường chưa. Không trả số liệu.
-//   GET  /api/nhanh?check=1   Gọi thử Nhanh.vn (danh sách kho + hóa đơn bán lẻ hôm nay),
+//   GET  /api/nhanh?check=1   Gọi thử Nhanh.vn (danh sách kho, hóa đơn bán lẻ hôm nay, đơn hàng),
 //                             chỉ trả ok / mã lỗi, không trả số liệu kinh doanh.
 //   POST /api/nhanh {from,to} Header X-Dashboard-Password. Trả số liệu tổng hợp cho dashboard:
 //                             tổng, theo showroom (kho), theo nhân viên bán, theo ngày.
@@ -217,9 +217,13 @@ let checkCache={at:0,result:null};
 async function runCheck(){
   if(checkCache.result&&Date.now()-checkCache.at<60*1000)return checkCache.result;
   const today=dateKey();
-  const [depot,retail]=await Promise.allSettled([fetchDepots(),fetchRetailBills(today,today,{maxPages:1})]);
+  const [depot,retail,order]=await Promise.allSettled([
+    fetchDepots(),
+    fetchRetailBills(today,today,{maxPages:1}),
+    api('/order/list',{paginator:{size:1}})
+  ]);
   const view=r=>r.status==='fulfilled'?{ok:true}:{ok:false,error:r.reason instanceof NhanhError?r.reason.toPublic():{message:String(r.reason?.message||r.reason).slice(0,300)}};
-  const result={checkedAt:new Date().toISOString(),depot:view(depot),retail:view(retail)};
+  const result={checkedAt:new Date().toISOString(),depot:view(depot),retail:view(retail),order:view(order)};
   checkCache={at:Date.now(),result};
   return result;
 }
