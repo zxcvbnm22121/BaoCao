@@ -328,7 +328,12 @@ async function runInspect(){
       partnerFields:countBy(praw,r=>Object.keys(r).filter(k=>/nhanh|partner|third|external|sync/i.test(k)).join(',')||'none',5)};
     out.overlap={nhanhPhoneInPancake:byPhone.length,bySaleChannel:countBy(byPhone,o=>o.channel?.saleChannel),nhanhAppOrderIdIsPancakeId:byAppId.length};
   }else out.pancakeError=String(pc.reason?.message||pc.value?.error||pc.reason);
-  console.log('[nhanh-inspect]',JSON.stringify(out));
+  const {topKeys,...nhRest}=out.nhanh||{};
+  const {saleName,createdByName,tags,productCodeShape,sums,shopName,domain,utmSource,...nhCore}=nhRest;
+  console.log('[nhanh-inspect:1]',JSON.stringify({window:out.window,...nhCore}));
+  console.log('[nhanh-inspect:2]',JSON.stringify({saleName,createdByName,tags,shopName,domain,utmSource}));
+  console.log('[nhanh-inspect:3]',JSON.stringify({productCodeShape,sums}));
+  console.log('[nhanh-inspect:4]',JSON.stringify({pancake:out.pancake,overlap:out.overlap,pancakeError:out.pancakeError}));
   return {logged:true,count:orders.length};
 }
 
