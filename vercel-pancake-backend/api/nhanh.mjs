@@ -282,7 +282,7 @@ async function runInspect(){
   inspectAt=Date.now();
   const today=dateKey(),from=addDays(today,-2);
   const fromTs=Math.floor(Date.parse(from+'T00:00:00+07:00')/1000),toTs=Math.floor(Date.now()/1000);
-  const [nh,pc]=await Promise.allSettled([fetchNhanhOrdersWindow(fromTs,toTs),fetchPancakeWindow(from,today)]);
+  const [nh,pc]=await Promise.allSettled([fetchNhanhOrdersWindow(fromTs,toTs),fetchPancakeWindow(addDays(today,-9),today)]);
   const out={window:`${from}..${today}`};
   if(nh.status==='rejected'){out.nhanhError=String(nh.reason?.message||nh.reason);console.log('[nhanh-inspect]',JSON.stringify(out));return out}
   const orders=nh.value.rows;
@@ -321,6 +321,33 @@ async function runInspect(){
     const praw=pc.value.rows;
     const phones=new Set(praw.map(r=>phoneKey(getPath(r,'bill_phone_number|shipping_address.phone_number|customer.phone_numbers.0|phone_number'))).filter(Boolean));
     const ids=new Set(praw.flatMap(r=>[getPath(r,'id'),getPath(r,'display_id'),getPath(r,'system_id')]).filter(Boolean).map(String));
+    const codeRe=/[A-Z]\d{6}[A-Z]{1,3}/g;
+    const pByPhone=new Map();
+    for(const r of praw){
+      const k=phoneKey(getPath(r,'bill_phone_number|shipping_address.phone_number|customer.phone_numbers.0|phone_number'));if(!k)continue;
+      const codes=new Set(JSON.stringify(r.items||r.variations||r.order_items||[]).toUpperCase().match(codeRe)||[]);
+      const created=String(getPath(r,'inserted_at|created_at')||'');
+      const net=num(getPath(r,'total_price_after_sub_discount|total_price'));
+      (pByPhone.get(k)||pByPhone.set(k,[]).get(k)).push({codes,created,net});
+    }
+    const nOrderNet=o=>(Array.isArray(o.products)?o.products:[]).reduce((a,p)=>a+num(p.totalAmount),0);
+    const cls=orders.map(o=>{
+      const k=phoneKey(o.shippingAddress?.mobile);const cand=k?pByPhone.get(k)||[]:[];
+      const nCodes=new Set((Array.isArray(o.products)?o.products:[]).flatMap(p=>String(p.code||p.parentCode||'').toUpperCase().match(codeRe)||[]));
+      const codeHit=cand.some(c=>[...nCodes].some(x=>c.codes.has(x)));
+      const amtHit=cand.some(c=>c.net>0&&Math.abs(c.net-nOrderNet(o))<=Math.max(1000,c.net*0.02));
+      return {o,phone:!!cand.length,codeHit,amtHit,noPhone:!k};
+    });
+    const un=cls.filter(c=>!c.phone);
+    out.match={phone:cls.filter(c=>c.phone).length,phoneAndCode:cls.filter(c=>c.codeHit).length,phoneAndAmount:cls.filter(c=>c.amtHit).length,phoneOnlyNoCodeNoAmt:cls.filter(c=>c.phone&&!c.codeHit&&!c.amtHit).length,nhanhNoPhone:cls.filter(c=>c.noPhone).length,
+      unmatched:un.length,
+      unmatchedBySource:countBy(un,c=>c.o.channel?.trafficSource),
+      unmatchedBySale:countBy(un,c=>c.o.info?.saleName),
+      unmatchedByType:countBy(un,c=>c.o.info?.type),
+      unmatchedByStatus:countBy(un,c=>c.o.info?.status),
+      unmatchedNet:Math.round(un.reduce((a,c)=>a+nOrderNet(c.o),0)),
+      matchedNet:Math.round(cls.filter(c=>c.phone).reduce((a,c)=>a+nOrderNet(c.o),0)),
+      matchedBySource:countBy(cls.filter(c=>c.phone),c=>c.o.channel?.trafficSource)};
     const byPhone=orders.filter(o=>phones.has(phoneKey(o.shippingAddress?.mobile)));
     const byAppId=orders.filter(o=>o.channel?.appOrderId&&ids.has(String(o.channel.appOrderId)));
     out.pancake={count:praw.length,withPhone:phones.size,
@@ -334,6 +361,10 @@ async function runInspect(){
   console.log('[nhanh-inspect:2]',JSON.stringify({saleName,createdByName,tags,shopName,domain,utmSource}));
   console.log('[nhanh-inspect:3]',JSON.stringify({productCodeShape,sums}));
   console.log('[nhanh-inspect:4]',JSON.stringify({pancake:out.pancake,overlap:out.overlap,pancakeError:out.pancakeError}));
+  if(out.match){const {unmatchedBySource,unmatchedBySale,unmatchedByType,unmatchedByStatus,matchedBySource,...m}=out.match;
+    console.log('[nhanh-inspect:5]',JSON.stringify(m));
+    console.log('[nhanh-inspect:6]',JSON.stringify({unmatchedBySource,unmatchedByType,unmatchedByStatus}));
+    console.log('[nhanh-inspect:7]',JSON.stringify({unmatchedBySale,matchedBySource}));}
   return {logged:true,count:orders.length};
 }
 
