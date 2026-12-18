@@ -561,6 +561,9 @@ function applyNhanhStatus(o,n){
   if(o.statusCode===6||o.statusCode===7)return false;
   const prevStatus=o.status,prevCode=o.statusCode,prevName=o.statusName;
   const status=mapStatus(code,'');
+  // POS đã ở trạng thái cuối (thành công / hoàn) thì không lùi về treo / đang giao:
+  // khi đó bản Nhanh chậm cập nhật.
+  if((prevStatus==='THANH_CONG'||prevStatus==='HOAN')&&(status==='TREO'||status==='DANG_GIAO'))return false;
   o.pancakeStatusCode=prevCode;
   o.pancakeStatusName=prevName;
   o.statusCode=code;
