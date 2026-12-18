@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {fetchNhanhOrders,normalizeNhanhOrder,applyPartialReturns,phoneKey,nhanhCredentials} from '../lib/nhanh-orders.mjs';
 
 const TZ='Asia/Ho_Chi_Minh';
 
@@ -451,7 +452,7 @@ function posReconciliationOf(orders){
   const days={};
   for(const o of orders){
     if(o.excludedExchangeSource||o.excludedCskhSource)continue;
-    const d=days[o.createdDate]??={posOrders:0,posNet:0,cancelledOrders:0,cancelledNet:0,untrackedOrders:0,untrackedNet:0};
+    const d=days[o.createdDate]??={posOrders:0,posNet:0,cancelledOrders:0,cancelledNet:0,untrackedOrders:0,untrackedNet:0,nhanhOrders:0,nhanhNet:0};
     d.posOrders++;d.posNet+=o.netAmount;
     if(o.excludedStatus){d.cancelledOrders++;d.cancelledNet+=o.netAmount}
     else if(!TRACKED_CHANNELS.has(o.channel)){d.untrackedOrders++;d.untrackedNet+=o.netAmount}
@@ -527,7 +528,76 @@ async function scanOrders(from,to,deadline,useTime){
   return {rawMap,passes};
 }
 
+// ---------- Đơn Nhanh.vn cộng thêm vào dữ liệu Pancake ----------
+// Đơn Sale Online nhập lại trên Nhanh để xuất kho showroom đã có trên Pancake, nên
+// chỉ cộng đơn Nhanh KHÔNG có đơn Pancake cùng SĐT khách, tạo trong khoảng
+// 10 ngày trước đến 1 ngày sau đơn Nhanh. Lỗi Nhanh không làm hỏng dữ liệu Pancake.
+const NHANH_DEDUPE_BEFORE_DAYS=10,NHANH_DEDUPE_AFTER_DAYS=1;
+const NHANH_BUDGET_MS=30000;
+const PANCAKE_PHONE_PATHS='bill_phone_number|shipping_address.phone_number|customer.phone_numbers.0|phone_number|customer.phone_number';
+const addDaysIso=(iso,n)=>{const d=new Date(iso+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)};
+function rawCreatedDate(raw){
+  try{return dateKey(parsePancakeDate(get(raw,'inserted_at|created_at|creation_time')))}catch{return''}
+}
+function addPhones(index,raws){
+  for(const raw of raws){
+    const k=phoneKey(get(raw,PANCAKE_PHONE_PATHS));
+    const d=rawCreatedDate(raw);
+    if(!k||!d)continue;
+    (index.get(k)||index.set(k,new Set()).get(k)).add(d);
+  }
+  return index;
+}
+const historyPhoneCache=new Map();
+async function pancakeHistoryPhones(from,deadline){
+  const hFrom=addDaysIso(from,-NHANH_DEDUPE_BEFORE_DAYS),hTo=addDaysIso(from,-2);
+  const key=hFrom+'|'+hTo,hit=historyPhoneCache.get(key);
+  if(hit&&Date.now()-hit.at<10*60*1000)return hit.index;
+  const scan=await scanOrders(hFrom,hTo,deadline,true);
+  const index=addPhones(new Map(),scan.rawMap.values());
+  historyPhoneCache.set(key,{at:Date.now(),index});
+  if(historyPhoneCache.size>30)historyPhoneCache.delete(historyPhoneCache.keys().next().value);
+  return index;
+}
+async function loadNhanhSide(from,to,deadline){
+  if(!nhanhCredentials())return {configured:false};
+  const nDeadline=Math.min(deadline,Date.now()+NHANH_BUDGET_MS);
+  const [nhanh,history]=await Promise.all([
+    fetchNhanhOrders(from,addDaysIso(to,0),nDeadline),
+    pancakeHistoryPhones(from,deadline)
+  ]);
+  return {configured:true,nhanh,history};
+}
+function mergeNhanhOrders(side,pancakeRaws,pancakeOrders,from,to){
+  const stats={configured:Boolean(side?.configured)};
+  if(!side?.configured)return {added:[],stats};
+  if(side.error){stats.error=side.error;return {added:[],stats}}
+  const index=addPhones(new Map(side.history),pancakeRaws);
+  // Tên Sale trên Nhanh → đúng chuỗi tên đang dùng trên Pancake (VD "Thu  - SOL").
+  const pancakeStaff=new Map();
+  for(const o of pancakeOrders){const k=staffKey(o.salesStaff);if(k&&!pancakeStaff.has(k))pancakeStaff.set(k,o.salesStaff)}
+  const all=side.nhanh.rows.map(raw=>normalizeNhanhOrder(raw,{sevenParentCode,dateKey})).filter(Boolean);
+  applyPartialReturns(all,side.nhanh.rows);
+  let duplicates=0,noPhone=0;const added=[];
+  for(const o of all){
+    if(o.createdDate<from||o.createdDate>to)continue;
+    if(!Number.isFinite(o.netAmount)||o.netAmount<0)continue;
+    const dates=o.customerPhoneKey?index.get(o.customerPhoneKey):null;
+    if(!o.customerPhoneKey)noPhone++;
+    if(dates){
+      const lo=addDaysIso(o.createdDate,-NHANH_DEDUPE_BEFORE_DAYS),hi=addDaysIso(o.createdDate,NHANH_DEDUPE_AFTER_DAYS);
+      if([...dates].some(d=>d>=lo&&d<=hi)){duplicates++;continue}
+    }
+    o.salesStaff=pancakeStaff.get(staffKey(o.salesStaff))||o.salesStaff;
+    delete o.customerPhoneKey;
+    added.push(o);
+  }
+  Object.assign(stats,{fetched:side.nhanh.rows.length,saleOrders:all.length,duplicates,added:added.length,noPhone,pages:side.nhanh.pages,truncated:side.nhanh.truncated});
+  return {added,stats};
+}
+
 async function fetchOrders(from,to,deadline){
+  const nhanhSide=loadNhanhSide(from,to,deadline).catch(e=>({configured:true,error:String(e?.message||e).slice(0,300)}));
   const first=await scanOrders(from,to,deadline,true);
   // Safety net: if the time filter ever returns nothing, read the old way.
   const scan=first.rawMap.size||deadline-Date.now()<FETCH_TIMEOUT_MS?first:(console.warn('[pancake] time-filtered read returned no orders; retrying without it'),await scanOrders(from,to,deadline,false));
@@ -540,8 +610,18 @@ async function fetchOrders(from,to,deadline){
   if(skippedOrders)console.warn(`Skipped ${skippedOrders} malformed Pancake order(s):`,skippedIds.slice(0,20).join(', '));
   const inRange=normalized.filter(o=>o&&o.createdDate>=from&&o.createdDate<=to);
   const posReconciliation=posReconciliationOf(inRange);
-  const orders=keepTrackedChannels(inRange);
-  return {orders,stats:{passes,skippedOrders,posReconciliation}};
+  const side=await nhanhSide;
+  const {added,stats:nhanh}=mergeNhanhOrders(side,raws,inRange,from,to);
+  if(nhanh.error)console.warn('[nhanh] skipped:',nhanh.error);
+  else if(nhanh.configured)console.log('[nhanh] merge',JSON.stringify(nhanh));
+  // Phần Nhanh trong cầu đối chiếu: POS − huỷ − ngoài kênh + Nhanh = tổng dashboard.
+  for(const o of added){
+    if(!TRACKED_CHANNELS.has(o.channel)||o.excludedFromDefaultReport)continue;
+    const d=posReconciliation[o.createdDate]??={posOrders:0,posNet:0,cancelledOrders:0,cancelledNet:0,untrackedOrders:0,untrackedNet:0,nhanhOrders:0,nhanhNet:0};
+    d.nhanhOrders++;d.nhanhNet+=o.netAmount;
+  }
+  const orders=keepTrackedChannels([...inRange,...added]);
+  return {orders,stats:{passes,skippedOrders,posReconciliation,nhanh}};
 }
 
 function buildPayload({orders,stats},from,to){
@@ -570,7 +650,7 @@ function buildPayload({orders,stats},from,to){
     d.orders++;d.net+=o.netAmount;d.cod+=o.codAmount;d.prepaid+=o.prepaidAmount;d.gross+=o.grossAmount;
   }
   return {
-    meta:{source:'PANCAKE',transport:'VERCEL_DIRECT',lastUpdated:new Date().toISOString(),from,to,count:orders.length,fetchPasses:stats.passes,skippedOrders:stats.skippedOrders,statusDistribution,channelDistribution,dayReconciliation,posReconciliation:stats.posReconciliation||{},pageCoverage,productCoverage},
+    meta:{source:'PANCAKE',transport:'VERCEL_DIRECT',lastUpdated:new Date().toISOString(),from,to,count:orders.length,fetchPasses:stats.passes,skippedOrders:stats.skippedOrders,statusDistribution,channelDistribution,dayReconciliation,posReconciliation:stats.posReconciliation||{},pageCoverage,productCoverage,nhanh:stats.nhanh||null,nhanhOrders:orders.filter(o=>o.dataSource==='NHANH').length},
     monthlyTarget:MONTHLY_TARGET,
     channelTargets:CHANNEL_TARGETS,
     orders

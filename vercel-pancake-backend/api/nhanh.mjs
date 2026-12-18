@@ -1,4 +1,5 @@
-// /api/nhanh: doanh thu showroom từ Nhanh.vn (hóa đơn bán lẻ, Open API v3).
+// /api/nhanh: kiểm tra kết nối Nhanh.vn và (khi token có quyền) doanh thu hóa đơn bán lẻ.
+// Đơn hàng Nhanh.vn được cộng vào dashboard qua /api/pancake (xem lib/nhanh-orders.mjs).
 //
 //   GET  /api/nhanh           Kiểm tra đã cấu hình biến môi trường chưa. Không trả số liệu.
 //   GET  /api/nhanh?check=1   Gọi thử Nhanh.vn (danh sách kho, hóa đơn bán lẻ hôm nay, đơn hàng),
@@ -228,160 +229,6 @@ async function runCheck(){
   return result;
 }
 
-// ---------- Tạm thời: khảo sát đơn hàng Nhanh.vn để đấu nối vào dashboard ----------
-// GET /api/nhanh?inspect=1 chỉ ghi số đếm tổng hợp vào runtime log của Vercel
-// (không có SĐT, tên khách, số tiền từng đơn) và trả về {logged:true}.
-const getPath=(o,path)=>String(path).split('|').map(p=>p.split('.').reduce((a,k)=>a&&typeof a==='object'?a[k]:undefined,o)).find(v=>v!==undefined&&v!==null&&v!=='');
-const phoneKey=v=>{const d=String(v||'').replace(/\D/g,'');return d.length>=9?d.slice(-9):''};
-function countBy(list,fn,top=20){
-  const m=new Map();
-  for(const x of list){const k=String(fn(x)??'∅');m.set(k,(m.get(k)||0)+1)}
-  return Object.fromEntries([...m.entries()].sort((a,b)=>b[1]-a[1]).slice(0,top));
-}
-async function fetchNhanhOrdersWindow(fromTs,toTs,maxPages=15){
-  const rows=[];let next=null,pages=0;
-  do{
-    const body={filters:{createdAtFrom:fromTs,createdAtTo:toTs},paginator:{size:100},dataOptions:{marketing:1}};
-    if(next)body.paginator.next=next;
-    const res=await api('/order/list',body);
-    rows.push(...(Array.isArray(res.data)?res.data:[]));
-    next=res?.paginator?.next||null;pages++;
-  }while(next&&pages<maxPages);
-  return {rows,pages,truncated:!!next};
-}
-async function fetchPancakeWindow(fromDay,toDay){
-  const key=(process.env.PANCAKE_API_KEY||'').trim();
-  if(!key)return {error:'no PANCAKE_API_KEY'};
-  let shop=(process.env.PANCAKE_SHOP_ID||'').trim();
-  if(!shop){
-    const r=await fetch(`https://pos.pages.fm/api/v1/shops?api_key=${encodeURIComponent(key)}`,{signal:AbortSignal.timeout(15000)});
-    const j=await r.json();const shops=Array.isArray(j.shops)?j.shops:Array.isArray(j.data)?j.data:[];
-    shop=String(shops[0]?.id||'');
-  }
-  const rows=[];
-  for(let page=1;page<=10;page++){
-    const url=new URL(`https://pos.pages.fm/api/v1/shops/${encodeURIComponent(shop)}/orders`);
-    url.searchParams.set('api_key',key);
-    url.searchParams.set('updateStatus','inserted_at');
-    url.searchParams.set('startDateTime',String(Math.floor(Date.parse(fromDay+'T00:00:00+07:00')/1000)));
-    url.searchParams.set('endDateTime',String(Math.floor(Date.parse(toDay+'T23:59:59+07:00')/1000)));
-    url.searchParams.set('page_number',String(page));
-    url.searchParams.set('page_size','500');
-    const r=await fetch(url,{signal:AbortSignal.timeout(15000)});
-    const j=await r.json();
-    const data=Array.isArray(j.data)?j.data:[];
-    rows.push(...data);
-    const total=Number(getPath(j,'total_pages|pagination.total_pages'))||0;
-    if(!data.length||(total&&page>=total))break;
-  }
-  return {rows};
-}
-let inspectAt=0;
-async function runInspect(){
-  if(Date.now()-inspectAt<60000)return {skipped:'rate'};
-  inspectAt=Date.now();
-  const today=dateKey(),from=addDays(today,-2);
-  const fromTs=Math.floor(Date.parse(from+'T00:00:00+07:00')/1000),toTs=Math.floor(Date.now()/1000);
-  const [nh,pc]=await Promise.allSettled([fetchNhanhOrdersWindow(fromTs,toTs),fetchPancakeWindow(addDays(today,-9),today)]);
-  const out={window:`${from}..${today}`};
-  if(nh.status==='rejected'){out.nhanhError=String(nh.reason?.message||nh.reason);console.log('[nhanh-inspect]',JSON.stringify(out));return out}
-  const orders=nh.value.rows;
-  const P=o=>Array.isArray(o.products)?o.products:[];
-  out.nhanh={
-    count:orders.length,pages:nh.value.pages,truncated:nh.value.truncated,
-    topKeys:{info:Object.keys(orders[0]?.info||{}),channel:Object.keys(orders[0]?.channel||{}),payment:Object.keys(orders[0]?.payment||{}),carrier:Object.keys(orders[0]?.carrier||{}),product:Object.keys(P(orders[0]||{})[0]||{})},
-    saleChannel:countBy(orders,o=>o.channel?.saleChannel),
-    type:countBy(orders,o=>o.info?.type),
-    status:countBy(orders,o=>o.info?.status),
-    depotId:countBy(orders,o=>o.info?.depotId),
-    trafficSource:countBy(orders,o=>o.channel?.trafficSource,25),
-    hasPageId:orders.filter(o=>o.channel?.pageId).length,
-    pageIdSample:countBy(orders.filter(o=>o.channel?.pageId),o=>o.channel.pageId,10),
-    hasAppOrderId:orders.filter(o=>o.channel?.appOrderId).length,
-    appOrderIdShape:countBy(orders.filter(o=>o.channel?.appOrderId),o=>String(o.channel.appOrderId).replace(/\d/g,'9').slice(0,16),8),
-    shopName:countBy(orders,o=>o.channel?.shopName,10),
-    domain:countBy(orders,o=>o.channel?.domain,10),
-    utmSource:countBy(orders,o=>o.channel?.marketting?.utmSource??o.channel?.marketing?.utmSource,10),
-    saleName:countBy(orders,o=>o.info?.saleName,15),
-    createdByName:countBy(orders,o=>o.info?.createdByName,15),
-    tags:countBy(orders.flatMap(o=>Array.isArray(o.info?.tags)?o.info.tags:[]),t=>t?.name,15),
-    productCodeShape:countBy(orders.flatMap(P),p=>String(p.code||'').replace(/\d/g,'9').slice(0,14),10),
-    productLines:orders.flatMap(P).length,
-    sums:{
-      productsTotalAmount:Math.round(orders.reduce((a,o)=>a+P(o).reduce((b,p)=>b+num(p.totalAmount),0),0)),
-      productsPriceQty:Math.round(orders.reduce((a,o)=>a+P(o).reduce((b,p)=>b+num(p.price)*num(p.quantity),0),0)),
-      orderDiscount:Math.round(orders.reduce((a,o)=>a+num(o.payment?.discount?.amount),0)),
-      codAmount:Math.round(orders.reduce((a,o)=>a+num(o.payment?.codAmount),0)),
-      transfer:Math.round(orders.reduce((a,o)=>a+num(o.payment?.transfer?.amount),0)),
-      deposit:Math.round(orders.reduce((a,o)=>a+num(o.payment?.deposit?.amount),0)),
-      customerShipFee:Math.round(orders.reduce((a,o)=>a+num(o.carrier?.customerShipFee),0))
-    }
-  };
-  if(pc.status==='fulfilled'&&pc.value.rows){
-    const praw=pc.value.rows;
-    const phones=new Set(praw.map(r=>phoneKey(getPath(r,'bill_phone_number|shipping_address.phone_number|customer.phone_numbers.0|phone_number'))).filter(Boolean));
-    const ids=new Set(praw.flatMap(r=>[getPath(r,'id'),getPath(r,'display_id'),getPath(r,'system_id')]).filter(Boolean).map(String));
-    const codeRe=/[A-Z]\d{6}[A-Z]{1,3}/g;
-    const pByPhone=new Map();
-    for(const r of praw){
-      const k=phoneKey(getPath(r,'bill_phone_number|shipping_address.phone_number|customer.phone_numbers.0|phone_number'));if(!k)continue;
-      const codes=new Set(JSON.stringify(r.items||r.variations||r.order_items||[]).toUpperCase().match(codeRe)||[]);
-      const created=String(getPath(r,'inserted_at|created_at')||'');
-      const net=num(getPath(r,'total_price_after_sub_discount|total_price'));
-      (pByPhone.get(k)||pByPhone.set(k,[]).get(k)).push({codes,created,net,gross:num(getPath(r,'total_price')),ship:num(getPath(r,'shipping_fee')),seller:String(getPath(r,'assigning_seller.name|seller.name|creator.name')||'')});
-    }
-    const nOrderNet=o=>(Array.isArray(o.products)?o.products:[]).reduce((a,p)=>a+num(p.totalAmount),0);
-    const cls=orders.map(o=>{
-      const k=phoneKey(o.shippingAddress?.mobile);const cand=k?pByPhone.get(k)||[]:[];
-      const nCodes=new Set((Array.isArray(o.products)?o.products:[]).flatMap(p=>String(p.code||p.parentCode||'').toUpperCase().match(codeRe)||[]));
-      const codeHit=cand.some(c=>[...nCodes].some(x=>c.codes.has(x)));
-      const amtHit=cand.some(c=>c.net>0&&Math.abs(c.net-nOrderNet(o))<=Math.max(1000,c.net*0.02));
-      return {o,phone:!!cand.length,codeHit,amtHit,noPhone:!k};
-    });
-    const un=cls.filter(c=>!c.phone);
-    const near=(a,b)=>b>0&&Math.abs(a-b)<=Math.max(1000,b*0.01);
-    const pairs=cls.filter(c=>c.phone).map(c=>{const k=phoneKey(c.o.shippingAddress?.mobile);const cands=pByPhone.get(k)||[];return {o:c.o,p:cands}});
-    const formulas={
-      productsTotal:o=>nOrderNet(o),
-      productsTotalPlusShip:o=>nOrderNet(o)+num(o.carrier?.customerShipFee),
-      paid:o=>num(o.payment?.codAmount)+num(o.payment?.transfer?.amount)+num(o.payment?.deposit?.amount)+num(o.payment?.credit?.amount)+num(o.payment?.usedPoints?.amount),
-      priceQtyMinusDisc:o=>(Array.isArray(o.products)?o.products:[]).reduce((a,p)=>a+num(p.price)*num(p.quantity)-num(p.discountAmount),0)-num(o.payment?.discount?.amount)
-    };
-    const fit={};
-    for(const [name,f] of Object.entries(formulas)){
-      fit[name]={vsNet:pairs.filter(x=>x.p.some(c=>near(f(x.o),c.net))).length,vsGross:pairs.filter(x=>x.p.some(c=>near(f(x.o),c.gross))).length};
-    }
-    console.log('[nhanh-inspect:8]',JSON.stringify({pairs:pairs.length,fit,pancakeShipSum:Math.round(praw.reduce((a,r)=>a+num(getPath(r,'shipping_fee')),0))}));
-    console.log('[nhanh-inspect:9]',JSON.stringify({pancakeSellers:countBy(praw,r=>getPath(r,'assigning_seller.name|seller.name|creator.name'),20),pancakeStatusByCode:countBy(praw,r=>getPath(r,'status'),20)}));
-    out.match={phone:cls.filter(c=>c.phone).length,phoneAndCode:cls.filter(c=>c.codeHit).length,phoneAndAmount:cls.filter(c=>c.amtHit).length,phoneOnlyNoCodeNoAmt:cls.filter(c=>c.phone&&!c.codeHit&&!c.amtHit).length,nhanhNoPhone:cls.filter(c=>c.noPhone).length,
-      unmatched:un.length,
-      unmatchedBySource:countBy(un,c=>c.o.channel?.trafficSource),
-      unmatchedBySale:countBy(un,c=>c.o.info?.saleName),
-      unmatchedByType:countBy(un,c=>c.o.info?.type),
-      unmatchedByStatus:countBy(un,c=>c.o.info?.status),
-      unmatchedNet:Math.round(un.reduce((a,c)=>a+nOrderNet(c.o),0)),
-      matchedNet:Math.round(cls.filter(c=>c.phone).reduce((a,c)=>a+nOrderNet(c.o),0)),
-      matchedBySource:countBy(cls.filter(c=>c.phone),c=>c.o.channel?.trafficSource)};
-    const byPhone=orders.filter(o=>phones.has(phoneKey(o.shippingAddress?.mobile)));
-    const byAppId=orders.filter(o=>o.channel?.appOrderId&&ids.has(String(o.channel.appOrderId)));
-    out.pancake={count:praw.length,withPhone:phones.size,
-      sourceNames:countBy(praw,r=>getPath(r,'order_sources_name|order_source_name'),15),
-      partnerFields:countBy(praw,r=>Object.keys(r).filter(k=>/nhanh|partner|third|external|sync/i.test(k)).join(',')||'none',5)};
-    out.overlap={nhanhPhoneInPancake:byPhone.length,bySaleChannel:countBy(byPhone,o=>o.channel?.saleChannel),nhanhAppOrderIdIsPancakeId:byAppId.length};
-  }else out.pancakeError=String(pc.reason?.message||pc.value?.error||pc.reason);
-  const {topKeys,...nhRest}=out.nhanh||{};
-  const {saleName,createdByName,tags,productCodeShape,sums,shopName,domain,utmSource,...nhCore}=nhRest;
-  console.log('[nhanh-inspect:1]',JSON.stringify({window:out.window,...nhCore}));
-  console.log('[nhanh-inspect:2]',JSON.stringify({saleName,createdByName,tags,shopName,domain,utmSource}));
-  console.log('[nhanh-inspect:3]',JSON.stringify({productCodeShape,sums}));
-  console.log('[nhanh-inspect:4]',JSON.stringify({pancake:out.pancake,overlap:out.overlap,pancakeError:out.pancakeError}));
-  if(out.match){const {unmatchedBySource,unmatchedBySale,unmatchedByType,unmatchedByStatus,matchedBySource,...m}=out.match;
-    console.log('[nhanh-inspect:5]',JSON.stringify(m));
-    console.log('[nhanh-inspect:6]',JSON.stringify({unmatchedBySource,unmatchedByType,unmatchedByStatus}));
-    console.log('[nhanh-inspect:7]',JSON.stringify({unmatchedBySale,matchedBySource}));}
-  return {logged:true,count:orders.length};
-}
-
 function cors(req,res){
   const origin=req.headers.origin||'';
   res.setHeader('Access-Control-Allow-Origin',origin===ALLOWED_ORIGIN?origin:ALLOWED_ORIGIN);
@@ -406,10 +253,6 @@ export default async function handler(req,res){
   const missing=missingEnv();
 
   if(req.method==='GET'||req.method==='HEAD'){
-    if(req.query?.inspect!==undefined&&!missing.length){
-      try{const r=await runInspect();return res.status(200).json({logged:!!r.logged,count:r.count??null,skipped:r.skipped||null})}
-      catch(e){console.error('[nhanh-inspect] failed',e?.message||e);return res.status(200).json({logged:false,error:'inspect failed'})}
-    }
     const out={ok:!missing.length,service:'nhanh',configured:!missing.length,missing};
     if(req.query?.check!==undefined&&!missing.length){
       out.checks=await runCheck();
